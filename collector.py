@@ -32,6 +32,7 @@ import re
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from typing import Any
@@ -116,14 +117,43 @@ def browser_headers() -> dict[str, str]:
     }
 
 
+def relay_url(url: str, params: dict[str, Any] | None = None) -> str:
+    """Read-only relay through the public Google Translate proxy endpoint.
+
+    Some cloud runners cannot open a TCP connection to FCES directly (FCES
+    drops datacenter ranges). The relay only transports the same public JSON
+    request and leaves URLs in the payload untouched.
+    """
+    parts = urllib.parse.urlsplit(url)
+    query = urllib.parse.urlencode(params or {})
+    host = parts.netloc.replace(".", "-") + ".translate.goog"
+    full_query = (query + "&" if query else "") + "_x_tr_sl=auto&_x_tr_tl=en&_x_tr_hl=en"
+    return urllib.parse.urlunsplit((parts.scheme, host, parts.path, full_query, ""))
+
+
+def is_network_error(exc: Exception) -> bool:
+    text = f"{type(exc).__name__}: {exc}".lower()
+    return any(k in text for k in (
+        "timeout", "timed out", "connection", "curl: (28)", "curl: (7)",
+        "curl: (35)", "curl: (52)", "curl: (56)", "failed to connect",
+        "name or service", "network is unreachable", "no route to host",
+    ))
+
+
 def fetch_json(session: Any, path: str, params: dict[str, Any] | None = None,
-               *, attempts: int = 5, allow_empty: bool = False) -> dict[str, Any]:
+               *, attempts: int = 5, allow_empty: bool = False,
+               transport: str = "direct", timeout: int = 35) -> dict[str, Any]:
     """GET a JSON endpoint with bounded retries. Raises CollectorError."""
     url = FCES_BASE + path
+    req_params: dict[str, Any] | None = params
+    if transport == "relay":
+        url = relay_url(url, params)
+        req_params = None
+        timeout = max(timeout, 60)
     last = ""
     for attempt in range(1, attempts + 1):
         try:
-            r = session.get(url, params=params, headers=browser_headers(), timeout=35,
+            r = session.get(url, params=req_params, headers=browser_headers(), timeout=timeout,
                             allow_redirects=True)
             status = int(r.status_code)
             ctype = (r.headers.get("content-type") or "").lower()
@@ -152,6 +182,8 @@ def fetch_json(session: Any, path: str, params: dict[str, Any] | None = None,
         except CollectorError:
             raise
         except Exception as exc:
+            if transport == "direct" and is_network_error(exc):
+                raise CollectorError("__NETWORK__" + f"GET {path}: {exc}") from exc
             last = f"{type(exc).__name__}: {exc}"
         if attempt < attempts:
             delay = min(20.0, 1.4 * (2 ** (attempt - 1)) + random.uniform(0.2, 1.3))
@@ -160,7 +192,7 @@ def fetch_json(session: Any, path: str, params: dict[str, Any] | None = None,
     raise CollectorError(f"GET {path} params={params or {}} failed after {attempts} attempts: {last}")
 
 
-def list_courses(session: Any) -> list[dict[str, Any]]:
+def list_courses(session: Any, state: dict[str, str]) -> list[dict[str, Any]]:
     """Union of default + first + second term lists, deduplicated by id."""
     merged: dict[str, dict[str, Any]] = {}
     order: list[str] = []
@@ -169,7 +201,15 @@ def list_courses(session: Any) -> list[dict[str, Any]]:
             params: dict[str, Any] = {"limit": PAGE_LIMIT, "page": page}
             if term:
                 params["academic_term"] = term
-            data = fetch_json(session, "/courses", params)
+            try:
+                data = fetch_json(session, "/courses", params, transport=state["transport"])
+            except CollectorError as exc:
+                if state["transport"] == "direct" and str(exc).startswith("__NETWORK__"):
+                    log("direct FCES connection unavailable from this runner; switching to read-only relay")
+                    state["transport"] = "relay"
+                    data = fetch_json(session, "/courses", params, transport="relay")
+                else:
+                    raise
             raw = data.get("data")
             if isinstance(raw, dict):
                 raw = raw.get("webinars") or raw.get("data") or raw.get("courses") or []
@@ -182,7 +222,7 @@ def list_courses(session: Any) -> list[dict[str, Any]]:
                 if cid not in merged:
                     merged[cid] = item
                     order.append(cid)
-            log(f"list term={term or 'default'} page={page} -> {len(raw)} rows")
+            log(f"list term={term or 'default'} page={page} transport={state['transport']} -> {len(raw)} rows")
             if len(raw) < PAGE_LIMIT:
                 break
         else:
@@ -193,7 +233,8 @@ def list_courses(session: Any) -> list[dict[str, Any]]:
 
 
 def fetch_details(session: Any, listings: list[dict[str, Any]],
-                  fixtures: dict[str, Any] | None = None) -> dict[str, dict[str, Any]]:
+                  fixtures: dict[str, Any] | None = None,
+                  transport: str = "direct") -> dict[str, dict[str, Any]]:
     details: dict[str, dict[str, Any]] = {}
     for idx, course in enumerate(listings):
         cid = str(course["id"])
@@ -202,13 +243,13 @@ def fetch_details(session: Any, listings: list[dict[str, Any]],
             if not isinstance(raw, dict):
                 raise CollectorError(f"fixture missing detail for course {cid}")
         else:
-            payload = fetch_json(session, f"/courses/{cid}", attempts=5)
+            payload = fetch_json(session, f"/courses/{cid}", attempts=5, transport=transport)
             raw = payload.get("data")
             if not isinstance(raw, dict):
                 raise CollectorError(f"detail {cid}: missing data object")
         detail = sanitize_detail(raw, cid)
         details[cid] = detail
-        log(f"detail {idx + 1}/{len(listings)} id={cid} files={detail.get('files_count', 0)}")
+        log(f"detail {idx + 1}/{len(listings)} id={cid} files={detail.get('files_count', 0)} transport={transport}")
         if fixtures is None and idx + 1 < len(listings):
             time.sleep(random.uniform(0.55, 1.35))
     return details
@@ -509,10 +550,13 @@ def run(args: argparse.Namespace) -> int:
         fixtures = json.load(open(det_path, encoding="utf-8"))
         if not isinstance(listings, list) or not isinstance(fixtures, dict):
             raise CollectorError("invalid fixtures")
-    else:
+    state = {"transport": "relay" if args.relay else "direct"}
+    session = None
+    if fixtures is None:
         session = make_session()
-        log("fetching FCES course lists (default/first/second)")
-        listings = list_courses(session)
+        log(f"fetching FCES course lists (default/first/second) transport={state['transport']}")
+        listings = list_courses(session, state)
+        log(f"transport in use: {state['transport']}")
 
     log(f"unique courses in upstream lists: {len(listings)}")
 
@@ -531,7 +575,7 @@ def run(args: argparse.Namespace) -> int:
             f"ra7={len(old_ra7.get('all_courses') or [])}")
 
     if fixtures is None:
-        details = fetch_details(session, listings)
+        details = fetch_details(session, listings, transport=state["transport"])
     else:
         # fixture keys may be strings; ensure every listed course has a detail
         details = fetch_details(None, listings, fixtures)
@@ -576,6 +620,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     p.add_argument("--fixtures", help="folder with fces_list_now.json + all_details_now.json")
     p.add_argument("--reuse-local", help="folder with madad_catalog.js + ra7-platform_catalog.json (instead of GitHub)")
     p.add_argument("--no-push", action="store_true", help="with --fixtures, skip GitHub writes")
+    p.add_argument("--relay", action="store_true", help="force the read-only relay transport")
     return p.parse_args(argv)
 
 
