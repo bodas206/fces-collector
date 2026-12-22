@@ -1,0 +1,42 @@
+name: Drive backup
+
+# One-way archive: FCES videos -> Google Drive, run entirely on GitHub runners
+# (zero home bandwidth). Dormant until the DRIVE_* secrets exist.
+
+on:
+  workflow_dispatch:
+    inputs:
+      courses:
+        description: "space-separated FCES course ids"
+        required: false
+        default: "2296 2297 2298 2307 2309"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: drive-backup
+  cancel-in-progress: false
+
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install client
+        run: python -m pip install --disable-pip-version-check "requests>=2.31,<3"
+
+      - name: Backup videos to Drive
+        env:
+          GITHUB_TOKEN: ${{ secrets.COLLECTOR_PAT }}
+          DRIVE_CLIENT_ID: ${{ secrets.DRIVE_CLIENT_ID }}
+          DRIVE_CLIENT_SECRET: ${{ secrets.DRIVE_CLIENT_SECRET }}
+          DRIVE_REFRESH_TOKEN: ${{ secrets.DRIVE_REFRESH_TOKEN }}
+          COURSES: ${{ github.event.inputs.courses }}
+        run: python drive_backup.py --courses $COURSES
