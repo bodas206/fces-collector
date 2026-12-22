@@ -47,6 +47,14 @@ FCES_BASE = "https://fces.softk.online/api/development"
 FCES_ORIGIN = "https://fces.softk.online"
 USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
+# Optional "hidden subscriber" identity: when the public (unauthenticated) API
+# is walled off, the collector logs in with a generic account and keeps pulling
+# through the authenticated path. Credentials live in GitHub Actions secrets,
+# never in the repo. If unset, the collector stays fully anonymous.
+AUTH_EMAIL = os.environ.get("FCES_LOGIN_EMAIL", "").strip()
+AUTH_PASSWORD = os.environ.get("FCES_LOGIN_PASSWORD", "").strip()
+_AUTH = {"tried": False, "token": None}
+
 OWNER = os.environ.get("COLLECTOR_OWNER", "bodas206")
 MADAD_REPO = os.environ.get("MADAD_REPO", "madad")
 RA7_REPO = os.environ.get("RA7_REPO", "ra7-platform")
@@ -108,13 +116,46 @@ def make_session():
 
 
 def browser_headers() -> dict[str, str]:
-    return {
+    h = {
         "Accept": "application/json, text/plain, */*",
         "Accept-Language": "ar,en-US;q=0.9,en;q=0.8",
         "Referer": FCES_ORIGIN + "/",
         "Origin": FCES_ORIGIN,
         "User-Agent": USER_AGENT,
     }
+    if _AUTH["token"]:
+        h["Authorization"] = "Bearer " + _AUTH["token"]
+    return h
+
+
+def ensure_auth(session: Any) -> None:
+    """Log in once with the hidden-subscriber account (if configured).
+
+    Idempotent: the first auth wall triggers a single login; the token is then
+    attached to every later request. Failure is non-fatal ? the collector keeps
+    trying the anonymous path and simply logs the wall.
+    """
+    if _AUTH["tried"] or not (AUTH_EMAIL and AUTH_PASSWORD):
+        return
+    _AUTH["tried"] = True
+    try:
+        r = session.post(FCES_BASE + "/login", json={"email": AUTH_EMAIL, "password": AUTH_PASSWORD},
+                         headers=browser_headers(), timeout=35)
+        data = json.loads((r.content or b"").decode("utf-8", "replace")) if r.content else {}
+        blob = data if isinstance(data, dict) else {}
+        payload = blob.get("data") if isinstance(blob.get("data"), dict) else blob
+        token = None
+        for key in ("token", "access_token", "api_token", "auth_token"):
+            if isinstance(payload.get(key), str) and payload.get(key):
+                token = payload[key]
+                break
+        if token:
+            _AUTH["token"] = token
+            log("hidden-subscriber login OK; authenticated path engaged")
+        else:
+            log("hidden-subscriber login returned no token; staying anonymous")
+    except Exception as exc:
+        log(f"hidden-subscriber login failed ({type(exc).__name__}: {exc}); staying anonymous")
 
 
 def relay_url(url: str, params: dict[str, Any] | None = None) -> str:
@@ -171,8 +212,14 @@ def fetch_json(session: Any, path: str, params: dict[str, Any] | None = None,
                     else:
                         return data
             elif status in (401, 403, 404, 410, 451):
-                # Auth wall / removed endpoint: do not hammer or fall back.
-                raise CollectorError(f"GET {path} -> HTTP {status}; upstream access changed")
+                # Auth wall / removed endpoint: engage the hidden-subscriber
+                # identity once, then keep retrying; anonymous path stays the
+                # default when no credentials are configured.
+                ensure_auth(session)
+                if _AUTH["token"]:
+                    last = f"HTTP {status} (auth wall; retrying authenticated)"
+                else:
+                    raise CollectorError(f"GET {path} -> HTTP {status}; upstream access changed")
             else:
                 last = f"HTTP {status} content-type={ctype or '?'} bytes={len(body)}"
                 # Cloudflare / HTML challenge or login page: never accept it.
