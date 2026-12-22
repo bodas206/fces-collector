@@ -62,9 +62,9 @@ BRANCH = os.environ.get("TARGET_BRANCH", "main")
 
 # Current term + next term only (the user asked to keep the fetch light).
 TERM_QUERIES = ("first", "second")
-# Year 3 only: the API honours academic_stage, so the lists stay small and only
-# third-year courses trigger a detail fetch.
-STAGE_FILTER = "third-year"
+# Years 3 + 4: the API honours academic_stage (comma-separated works), so the
+# lists stay small and only those years trigger a detail fetch.
+STAGE_FILTER = "third-year,fourth-year"
 PAGE_LIMIT = 100
 MAX_PAGES = 10
 
@@ -143,7 +143,7 @@ def ensure_auth(session: Any) -> None:
         return
     _AUTH["tried"] = True
     try:
-        r = session.post(FCES_BASE + "/login", json={"email": AUTH_EMAIL, "password": AUTH_PASSWORD},
+        r = session.post(FCES_BASE + "/login", json={"username": AUTH_EMAIL, "password": AUTH_PASSWORD},
                          headers=browser_headers(), timeout=35)
         data = json.loads((r.content or b"").decode("utf-8", "replace")) if r.content else {}
         blob = data if isinstance(data, dict) else {}
@@ -438,7 +438,7 @@ def build_fces_catalog(listings: list[dict[str, Any]], details: dict[str, dict[s
 def guard_collapse(old_count: int, new_count: int) -> None:
     if new_count == 0:
         raise CollectorError("refusing to publish an empty catalog")
-    # the collector now scopes to third-year only, so a healthy run is much
+    # the collector now scopes to years 3 + 4, so a healthy run is much
     # smaller than the all-years count; only a near-empty result is a failure.
     if old_count >= 8 and new_count < 3:
         raise CollectorError(f"refusing to publish: course count collapsed {old_count} -> {new_count}")
@@ -615,10 +615,10 @@ def run(args: argparse.Namespace) -> int:
         listings = list_courses(session, state)
         log(f"transport in use: {state['transport']}")
 
-    # scope guard: the run is third-year-only, so drop anything else even if
+    # scope guard: the run targets years 3 + 4, so drop anything else even if
     # the upstream ignored academic_stage.
-    listings = [c for c in listings if year_of(c) == 3]
-    log(f"unique courses in upstream lists: {len(listings)} (third-year only)")
+    listings = [c for c in listings if year_of(c) in (3, 4)]
+    log(f"unique courses in upstream lists: {len(listings)} (years 3+4)")
 
     token = os.environ.get("GITHUB_TOKEN", "").strip()
     gh = None
