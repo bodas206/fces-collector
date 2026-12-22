@@ -1,10 +1,6 @@
 name: FCES collector
 
 on:
-  schedule:
-    # Every 8 hours, off the top of the hour. Three refresh cycles/day keeps
-    # R2 signed URLs (12 h expiry) comfortably fresh.
-    - cron: "17 */8 * * *"
   workflow_dispatch:
 
 permissions:
