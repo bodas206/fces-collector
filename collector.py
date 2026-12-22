@@ -398,6 +398,7 @@ def build_outputs(listings: list[dict[str, Any]], details: dict[str, dict[str, A
     generated = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     madad_js_obj = {
+        "generated": generated,
         "years": fces["years"],
         "all_courses": fces["all_courses"],
         "fces_details": fces["fces_details"],
@@ -418,7 +419,9 @@ def build_outputs(listings: list[dict[str, Any]], details: dict[str, dict[str, A
         ra7_full["years"][y] = list(fces["years"][y]) + smart
     ra7_full["all_courses"] = [c for y in ("1", "2", "3", "4") for c in ra7_full["years"][y]]
     ra7_full["fces_details"] = fces["fces_details"]
+    ra7_full["generated"] = generated
     ra7_js_obj = {
+        "generated": generated,
         "years": ra7_full["years"],
         "all_courses": ra7_full["all_courses"],
         "fces_details": ra7_full["fces_details"],
@@ -432,7 +435,7 @@ def build_outputs(listings: list[dict[str, Any]], details: dict[str, dict[str, A
         "by_year": {y: len(fces["years"][y]) for y in ("1", "2", "3", "4")},
         "madad": {
             "catalog.js": compact_js("__FCES_CATALOG", madad_js_obj).encode("utf-8"),
-            "catalog.live.json": (json.dumps(madad_live_obj, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
+            "catalog.live.json": (json.dumps(madad_live_obj, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8"),
         },
         "ra7": {
             "catalog.json": (json.dumps(ra7_full, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
