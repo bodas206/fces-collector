@@ -60,7 +60,11 @@ MADAD_REPO = os.environ.get("MADAD_REPO", "madad")
 RA7_REPO = os.environ.get("RA7_REPO", "ra7-platform")
 BRANCH = os.environ.get("TARGET_BRANCH", "main")
 
-TERM_QUERIES = (None, "first", "second")
+# Current term + next term only (the user asked to keep the fetch light).
+TERM_QUERIES = ("first", "second")
+# Year 3 only: the API honours academic_stage, so the lists stay small and only
+# third-year courses trigger a detail fetch.
+STAGE_FILTER = "third-year"
 PAGE_LIMIT = 100
 MAX_PAGES = 10
 
@@ -245,7 +249,8 @@ def list_courses(session: Any, state: dict[str, str]) -> list[dict[str, Any]]:
     order: list[str] = []
     for term in TERM_QUERIES:
         for page in range(1, MAX_PAGES + 1):
-            params: dict[str, Any] = {"limit": PAGE_LIMIT, "page": page}
+            params: dict[str, Any] = {"limit": PAGE_LIMIT, "page": page,
+                                       "academic_stage": STAGE_FILTER}
             if term:
                 params["academic_term"] = term
             try:
@@ -433,8 +438,10 @@ def build_fces_catalog(listings: list[dict[str, Any]], details: dict[str, dict[s
 def guard_collapse(old_count: int, new_count: int) -> None:
     if new_count == 0:
         raise CollectorError("refusing to publish an empty catalog")
-    if old_count >= 8 and new_count < max(4, int(old_count * 0.5)):
-        raise CollectorError(f"refusing to publish: course count dropped {old_count} -> {new_count}")
+    # the collector now scopes to third-year only, so a healthy run is much
+    # smaller than the all-years count; only a near-empty result is a failure.
+    if old_count >= 8 and new_count < 3:
+        raise CollectorError(f"refusing to publish: course count collapsed {old_count} -> {new_count}")
 
 
 def build_outputs(listings: list[dict[str, Any]], details: dict[str, dict[str, Any]],
@@ -608,7 +615,10 @@ def run(args: argparse.Namespace) -> int:
         listings = list_courses(session, state)
         log(f"transport in use: {state['transport']}")
 
-    log(f"unique courses in upstream lists: {len(listings)}")
+    # scope guard: the run is third-year-only, so drop anything else even if
+    # the upstream ignored academic_stage.
+    listings = [c for c in listings if year_of(c) == 3]
+    log(f"unique courses in upstream lists: {len(listings)} (third-year only)")
 
     token = os.environ.get("GITHUB_TOKEN", "").strip()
     gh = None
